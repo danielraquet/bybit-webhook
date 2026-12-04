@@ -2413,10 +2413,17 @@ def webhook():
     test_mode     = str(data.get("testMode",     "false")).lower() == "true"
     test_bal_pct  = float(data.get("testBalancePct",  0.1))
     test_leverage = int(data.get("testLeverage", 2))
+    # sd-1.23: the indicator sends trend-filter vetoes as normal signals carrying
+    # trendBlocked=true, so the journal can price what the filter costs. Accept bool, the
+    # string "true" and 1 — anything else is a live signal. Parsed here, ahead of the dedup
+    # guard, so a blocked record and a real signal at the same price never collide.
+    _tb_raw       = data.get("trendBlocked")
+    trend_blocked = (_tb_raw is True) or (_tb_raw == 1) or \
+                    (isinstance(_tb_raw, str) and _tb_raw.strip().lower() == "true")
     log.info(f"Parsed: symbol={symbol} side={side} orderType={order_type} entry={entry} sl={sl} tp={tp} barSeconds={bar_seconds} testMode={test_mode}")
 
     # ── Deduplication guard — block identical signal within DEDUP_WINDOW seconds ─
-    _dedup_key = (symbol, side, round(entry, 6))
+    _dedup_key = (symbol, side, round(entry, 6), trend_blocked)
     _now = time.time()
     _last_seen = _dedup_cache.get(_dedup_key)
     if _last_seen and (_now - _last_seen) < DEDUP_WINDOW:
@@ -2449,6 +2456,10 @@ def webhook():
                 "zoneSizePct":       data.get("zoneSizePct"),
                 "zoneSizeAtr":       data.get("zoneSizeAtr"),
                 "zoneHeightMode":    data.get("zoneHeightMode"),
+                "trendBlocked":      data.get("trendBlocked"),
+                "trendFilterMode":   data.get("trendFilterMode"),
+                "btcTrend":          data.get("btcTrend"),
+                "ownTrend":          data.get("ownTrend"),
                 "impulseRatioActual":data.get("impulseRatioActual"),
                 "structureOk":       data.get("structureOk"),
                 "klNear":            data.get("klNear"),
@@ -2469,6 +2480,19 @@ def webhook():
             log.info(f"Patched skipped trade: {symbol} {side} source={source} tf={tf_label} rows={updated}")
         except Exception as _e:
             log.warning(f"Could not patch skipped trade metadata: {_e}")
+
+    # ── Trend-filter shadow signal — MUST return before any order path (sd-1.23) ──
+    # A blocked signal carries complete, valid order JSON: entry, SL, TP, size, the lot. The
+    # ONLY thing separating it from a live trade is this check, so it sits as early as it can
+    # while still having _log_skip available, and it returns unconditionally. If this guard is
+    # ever moved or weakened, every signal the trend filter rejects becomes a real position —
+    # the exact opposite of what the filter exists to do.
+    if trend_blocked:
+        _tb_reason = (f"Trend filter blocked ({data.get('trendFilterMode') or '?'}: "
+                      f"btc={data.get('btcTrend')} own={data.get('ownTrend')}) — recorded, not traded")
+        log.info(f"{symbol} {side} TREND-BLOCKED — logged only, no order placed. {_tb_reason}")
+        _log_skip(_tb_reason)
+        return jsonify({"status": "skipped", "message": _tb_reason, "trendBlocked": True}), 200
 
     # ── Restricted time window check ──────────────────────────────────────────
     is_restricted, restrict_reason = is_restricted_time(RESTRICTED_TIMES, TIMEZONE_OFFSET)
@@ -2574,6 +2598,10 @@ def webhook():
             "zoneSizePct":       data.get("zoneSizePct"),
                 "zoneSizeAtr":       data.get("zoneSizeAtr"),
                 "zoneHeightMode":    data.get("zoneHeightMode"),
+                "trendBlocked":      data.get("trendBlocked"),
+                "trendFilterMode":   data.get("trendFilterMode"),
+                "btcTrend":          data.get("btcTrend"),
+                "ownTrend":          data.get("ownTrend"),
             "impulseRatioActual":data.get("impulseRatioActual"),
             "structureOk":       data.get("structureOk"),
             "klNear":            data.get("klNear"),
@@ -2759,6 +2787,10 @@ def webhook():
                                      "zoneSizePct":       data.get("zoneSizePct"),
                 "zoneSizeAtr":       data.get("zoneSizeAtr"),
                 "zoneHeightMode":    data.get("zoneHeightMode"),
+                "trendBlocked":      data.get("trendBlocked"),
+                "trendFilterMode":   data.get("trendFilterMode"),
+                "btcTrend":          data.get("btcTrend"),
+                "ownTrend":          data.get("ownTrend"),
                                      "zoneAgeBars":       data.get("zoneAgeBars"),
                                      "zoneScore":         data.get("zoneScore"),
                                      "zoneSweep":         data.get("zoneSweep"),
