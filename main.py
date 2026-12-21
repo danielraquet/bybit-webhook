@@ -1496,7 +1496,7 @@ def poll_closed_trades():
             )
             ws.order_stream(callback=_handle_order_update)
             ws.execution_stream(callback=_handle_execution_update)
-            log.info("✅ WebSocket connected — listening for real-time order updates")
+            log.info(f"✅ WebSocket connected in pid {os.getpid()} — listening for real-time order updates")
             _ws_connected = True
             ws_started = True
             # Keep alive — detect stale connection via heartbeat
@@ -10781,11 +10781,295 @@ def _trail_deregister(order_id):
         threading.Thread(target=_cancel_order_quiet, args=(st["symbol"], st["tp1_order_id"]), daemon=True).start()
 
 
-import os as _os_guard
-if not _os_guard.environ.get("_MAIN_STARTED"):
-    _os_guard.environ["_MAIN_STARTED"] = "1"
-    _start_poller()
-    threading.Thread(target=_delayed_startup, daemon=True).start()
-    threading.Thread(target=_restricted_time_watcher, daemon=True).start()
-    threading.Thread(target=_trail_watcher, daemon=True).start()
-    threading.Thread(target=_trail_resync_loop, daemon=True).start()
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# RECONCILER — closes journal rows the WebSocket missed
+#
+# Opens and closes reach the journal by different roads. An open is written by the
+# HTTP webhook. A close is written ONLY by _handle_execution_update, fed by the Bybit
+# private WebSocket. Bybit does not replay executions after a reconnect, so every
+# second the socket is down is a close that is lost permanently — the row sits at
+# status='open' forever and is excluded from every statistic on every page.
+#
+# An earlier REST reconciler was disabled because it matched "the most recent close on
+# the same side", which can close the wrong trade. That was a bad matching key, not a
+# bad idea. This one matches on the position's AVERAGE ENTRY PRICE, which Bybit reports
+# per closed position and which the journal stores to six decimals, and it refuses to
+# act whenever the match is not unique. Refusals are logged and listed at /journal/stuck
+# rather than guessed at — a wrong close is far worse than a late one.
+# ═══════════════════════════════════════════════════════════════════════════════
+RECONCILE_ENABLED    = os.getenv("RECONCILE_ENABLED", "true").lower() == "true"
+RECONCILE_INTERVAL   = max(60.0, float(os.getenv("RECONCILE_INTERVAL", "300") or "300"))
+RECONCILE_MIN_AGE_MIN = max(2, int(os.getenv("RECONCILE_MIN_AGE_MIN", "10") or "10"))
+# How close an avgEntryPrice must be to the journal's entry to count as the same trade.
+RECONCILE_PRICE_TOL  = max(1e-6, float(os.getenv("RECONCILE_PRICE_TOL", "0.001") or "0.001"))
+
+
+def _rec_parse_ts(value):
+    """opened_at is stored as 'YYYY-MM-DD HH:MM:SS' UTC; be forgiving about the rest."""
+    s = str(value or "").strip()
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f"):
+        try:
+            return datetime.strptime(s[:26], fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _rec_open_rows(min_age_min):
+    """Journal rows still marked open and old enough that a close should have arrived."""
+    import psycopg2.extras as _pgr
+    conn = get_db()
+    try:
+        with conn.cursor(cursor_factory=_pgr.RealDictCursor) as cur:
+            cur.execute("""SELECT id, symbol, side, qty, entry, sl, tp, tp1, tp1_pct, order_id,
+                                  opened_at, source, timeframe, leverage, notes
+                           FROM trades
+                           WHERE status='open'
+                             AND opened_at::timestamp < (NOW() AT TIME ZONE 'UTC') - make_interval(mins => %s)
+                           ORDER BY opened_at ASC LIMIT 200""", (min_age_min,))
+            rows = [dict(r) for r in cur.fetchall()]
+        conn.commit()
+    finally:
+        conn.close()
+    return rows
+
+
+def _rec_closed_records(symbol):
+    """Bybit's closed-PnL history for one symbol, newest first. None if the call failed."""
+    try:
+        resp = _api_call(session.get_closed_pnl, category="linear", symbol=symbol, limit=100)
+        if resp.get("retCode", -1) != 0:
+            log.warning(f"Reconcile: closed-PnL lookup for {symbol} returned {resp.get('retMsg')}")
+            return None
+        out = []
+        for r in resp.get("result", {}).get("list", []) or []:
+            try:
+                out.append({
+                    "entry":   float(r.get("avgEntryPrice") or 0),
+                    "exit":    float(r.get("avgExitPrice") or 0),
+                    "pnl":     float(r.get("closedPnl") or 0),
+                    "qty":     float(r.get("closedSize") or r.get("qty") or 0),
+                    "at":      datetime.utcfromtimestamp(int(r.get("createdTime") or 0) / 1000.0),
+                    "orderId": r.get("orderId") or "",
+                })
+            except (TypeError, ValueError):
+                continue
+        return out
+    except Exception as e:
+        log.warning(f"Reconcile: closed-PnL lookup for {symbol} failed: {e}")
+        return None
+
+
+def _rec_match(trade, records, siblings):
+    """Find the closed-PnL legs belonging to one open journal row.
+
+    Returns (legs, refusal). Exactly one of them is set. A refusal means the match was
+    not unique, and the row is left alone — never closed on a guess."""
+    entry = float(trade.get("entry") or 0)
+    if entry <= 0:
+        return None, "journal row has no entry price"
+    opened = _rec_parse_ts(trade.get("opened_at"))
+
+    # Another open row on the same symbol at nearly the same price cannot be told apart
+    # from this one by entry price, so neither is touched.
+    for other in siblings:
+        if other["id"] == trade["id"]:
+            continue
+        oe = float(other.get("entry") or 0)
+        if oe > 0 and abs(oe - entry) / entry <= RECONCILE_PRICE_TOL:
+            return None, f"another open row (id {other['id']}) has nearly the same entry price"
+
+    legs = [r for r in records
+            if r["entry"] > 0 and abs(r["entry"] - entry) / entry <= RECONCILE_PRICE_TOL
+            and (opened is None or r["at"] >= opened - timedelta(minutes=5))]
+    if not legs:
+        return None, "no closed-PnL record matches this entry price (still open, or older than Bybit's window)"
+
+    # Legs of one position all share its average entry price. Two clusters at different
+    # prices inside the tolerance would mean two separate positions: refuse.
+    spread = max(r["entry"] for r in legs) - min(r["entry"] for r in legs)
+    if entry > 0 and spread / entry > RECONCILE_PRICE_TOL / 2:
+        return None, "matching records span more than one position"
+    return sorted(legs, key=lambda r: r["at"]), None
+
+
+def _rec_close_row(trade, legs):
+    """Write the close exactly as the WebSocket path does, from Bybit's own numbers."""
+    total   = sum(r["pnl"] for r in legs)
+    last    = legs[-1]
+    first   = legs[0]
+    entry   = float(trade.get("entry") or 0)
+    qty     = float(trade.get("qty") or 0)
+    pnl_pct = round(total / (entry * qty) * 100, 2) if entry > 0 and qty > 0 else 0.0
+    # More than one leg means a partial exit ran first, which is what the two-stage exit
+    # produces; label it the same way the live path does.
+    if len(legs) > 1:
+        outcome = "tp1_tp2" if total > 0 else "tp1_sl"
+        tp1_exit = first["exit"] or None
+    else:
+        outcome = "tp" if total > 0 else "sl"
+        tp1_exit = None
+    closed_at = last["at"].strftime("%Y-%m-%d %H:%M:%S")
+
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""UPDATE trades SET status='closed', outcome=%s, exit_price=%s,
+                               pnl=%s, pnl_pct=%s, closed_at=%s, exit_tp1_price=%s
+                           WHERE id=%s AND status='open'""",
+                        (outcome, last["exit"], total, pnl_pct, closed_at, tp1_exit, trade["id"]))
+            changed = cur.rowcount
+        conn.commit()
+    finally:
+        conn.close()
+    if changed:
+        log.info(f"🔁 Reconciled {trade['symbol']} id={trade['id']} — {outcome.upper()} "
+                 f"@ {last['exit']} PnL={total:.4f} across {len(legs)} leg(s), closed {closed_at}")
+        try:
+            _trail_deregister(str(trade.get("order_id") or ""))
+        except Exception:
+            pass
+    return changed, outcome, total, last["exit"], closed_at
+
+
+def _reconcile_once(dry_run=False):
+    """One pass. Returns a row per candidate saying what was done, or why not."""
+    report = []
+    rows = _rec_open_rows(RECONCILE_MIN_AGE_MIN)
+    by_symbol = {}
+    for r in rows:
+        by_symbol.setdefault(r["symbol"], []).append(r)
+
+    for symbol, siblings in by_symbol.items():
+        pos = _get_position(symbol)
+        if pos is None:
+            for t in siblings:
+                report.append({"id": t["id"], "symbol": symbol, "action": "skipped",
+                               "reason": "position lookup failed"})
+            continue
+        if pos:
+            # Genuinely still in a position on this symbol. Leave every row alone rather
+            # than guess which of them the live position belongs to.
+            for t in siblings:
+                report.append({"id": t["id"], "symbol": symbol, "action": "open",
+                               "reason": f"position still live on Bybit (size {pos.get('size')})"})
+            continue
+        records = _rec_closed_records(symbol)
+        if records is None:
+            for t in siblings:
+                report.append({"id": t["id"], "symbol": symbol, "action": "skipped",
+                               "reason": "closed-PnL lookup failed"})
+            continue
+        for t in siblings:
+            legs, refusal = _rec_match(t, records, siblings)
+            if refusal:
+                report.append({"id": t["id"], "symbol": symbol, "side": t["side"],
+                               "entry": float(t.get("entry") or 0), "opened_at": str(t.get("opened_at") or ""),
+                               "action": "needs a human", "reason": refusal})
+                continue
+            total = sum(r["pnl"] for r in legs)
+            if dry_run:
+                report.append({"id": t["id"], "symbol": symbol, "side": t["side"],
+                               "entry": float(t.get("entry") or 0), "opened_at": str(t.get("opened_at") or ""),
+                               "action": "would close", "legs": len(legs), "pnl": round(total, 4),
+                               "exit": legs[-1]["exit"], "closed_at": legs[-1]["at"].strftime("%Y-%m-%d %H:%M:%S")})
+                continue
+            changed, outcome, total, exit_px, closed_at = _rec_close_row(t, legs)
+            report.append({"id": t["id"], "symbol": symbol, "side": t["side"],
+                           "action": "closed" if changed else "no change",
+                           "outcome": outcome, "legs": len(legs), "pnl": round(total, 4),
+                           "exit": exit_px, "closed_at": closed_at})
+    return report
+
+
+def _reconcile_loop():
+    time.sleep(40)
+    if not RECONCILE_ENABLED:
+        log.info("Reconciler is DISABLED (RECONCILE_ENABLED=false) — closes the WebSocket misses stay missing")
+        return
+    log.info(f"Reconciler started (every {RECONCILE_INTERVAL:.0f}s, rows older than "
+             f"{RECONCILE_MIN_AGE_MIN}min, price tolerance {RECONCILE_PRICE_TOL * 100:.2f}%)")
+    while True:
+        try:
+            report = _reconcile_once(dry_run=False)
+            closed = [r for r in report if r.get("action") == "closed"]
+            stuck  = [r for r in report if r.get("action") == "needs a human"]
+            if closed or stuck:
+                log.info(f"Reconcile pass: {len(closed)} closed, {len(stuck)} need a human, "
+                         f"{len(report)} candidate(s) examined")
+            for r in stuck:
+                log.warning(f"Reconcile: {r['symbol']} id={r['id']} left open — {r['reason']}")
+        except Exception as e:
+            log.error(f"Reconcile pass failed: {e}")
+        time.sleep(RECONCILE_INTERVAL)
+
+
+@app.route("/journal/stuck", methods=["GET"])
+def journal_stuck():
+    """What the reconciler would do, without doing it. Add ?apply=1 to actually close."""
+    try:
+        apply_it = str(request.args.get("apply", "")).lower() in ("1", "true", "yes")
+        report = _reconcile_once(dry_run=not apply_it)
+        return jsonify({
+            "status": "ok",
+            "applied": apply_it,
+            "ws_connected": _ws_connected,
+            "min_age_min": RECONCILE_MIN_AGE_MIN,
+            "price_tolerance_pct": RECONCILE_PRICE_TOL * 100,
+            "candidates": len(report),
+            "rows": report,
+        }), 200
+    except Exception as e:
+        log.error(f"/journal/stuck failed: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# BACKGROUND THREADS — started on the first request THIS PROCESS serves, never at import
+#
+# The previous guard keyed off an environment variable, and os.environ is inherited
+# across fork(). Under `gunicorn --preload` the master imported this module, set the
+# variable, started these threads IN THE MASTER, then forked. Threads do not survive a
+# fork, and each child saw the variable already set and started none of its own. HTTP
+# kept working perfectly and the Bybit WebSocket existed nowhere, so trades opened and
+# never closed. Starting on the first request instead guarantees the threads run in a
+# process that actually serves traffic, whatever gunicorn is told to do.
+#
+# This app must still run with ONE worker. _trail_state, _dedup_cache, _bot_order_ids
+# and _watch_cache are plain dicts in process memory, so with several workers a trade
+# registered by one is invisible to the others and its partial exit and break-even move
+# silently never happen. Threads give the concurrency instead:
+#
+#     gunicorn main:app --workers 1 --threads 8 --timeout 120
+#
+# The pid is logged below: if that line appears more than once per deploy with different
+# pids, more than one worker is running and the trail state is already split.
+# ═══════════════════════════════════════════════════════════════════════════════
+_bg_started = False
+_bg_lock = threading.Lock()
+
+
+def _ensure_background():
+    global _bg_started
+    if _bg_started:
+        return
+    with _bg_lock:
+        if _bg_started:
+            return
+        _bg_started = True
+        log.info(f"Starting background threads in pid {os.getpid()}")
+        _start_poller()
+        threading.Thread(target=_delayed_startup, daemon=True).start()
+        threading.Thread(target=_restricted_time_watcher, daemon=True).start()
+        threading.Thread(target=_trail_watcher, daemon=True).start()
+        threading.Thread(target=_trail_resync_loop, daemon=True).start()
+        threading.Thread(target=_reconcile_loop, daemon=True).start()
+
+
+@app.before_request
+def _bg_boot():
+    if not _bg_started:
+        _ensure_background()
